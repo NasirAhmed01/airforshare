@@ -31,6 +31,110 @@ const writeIndex = (KV, code, list) =>
     ? KV.put(`i:${code}`, JSON.stringify(list), { expirationTtl: TTL_S })
     : KV.delete(`i:${code}`);
 
+// ===== AirForShare add-on: file preview + PDF viewer. Paste above "export default". =====
+const VIEWER = String.raw`
+<style>
+#viewer{width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;margin:0;padding:0;border:0;background:var(--paper);color:var(--ink)}
+#viewer[open]{display:flex;flex-direction:column}
+.vtop{display:flex;gap:8px;align-items:center;padding:10px 12px;padding-top:calc(10px + env(safe-area-inset-top,0px));background:var(--board);color:var(--board-ink)}
+#vname{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:700}
+.vtop button,.vtop a{padding:8px 12px;border-radius:8px;border:1px solid var(--board-line);color:inherit;text-decoration:none;font-size:14px}
+#vbody{flex:1;min-height:0;overflow:auto;padding:12px;text-align:center}
+#vbody canvas{display:block;margin:0 auto 12px;background:#fff}
+#vbody img,#vbody video{max-width:100%;max-height:100%}
+#vbody audio{width:100%;max-width:520px}
+</style>
+<dialog id="viewer" aria-labelledby="vname">
+  <div class="vtop"><span id="vname"></span><button id="zoomOut" aria-label="Zoom out">−</button><button id="zoomIn" aria-label="Zoom in">+</button><a id="vdl">Download</a><button id="vclose">Close</button></div>
+  <div id="vbody"></div>
+</dialog>
+<script>
+const PDFJS = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/";
+const kindOf = (n) => /\.pdf$/i.test(n) ? "pdf" : /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(n) ? "img" : /\.(mp4|webm|mov|m4v)$/i.test(n) ? "video" : /\.(mp3|wav|m4a|ogg|aac|flac)$/i.test(n) ? "audio" : "";
+let pdf = null, task = null, zoom = 1, io = null, view = 0;
+
+function drawPdf() {
+  const box = $("#vbody"), doc = pdf, v = view;
+  if (io) io.disconnect();
+  io = new IntersectionObserver((list) => list.forEach(async (en) => {
+    if (!en.isIntersecting) return;
+    const c = en.target; io.unobserve(c);
+    try {
+      const page = await doc.getPage(Number(c.dataset.p));
+      if (v !== view) return;
+      const base = page.getViewport({ scale: 1 });
+      const vp = page.getViewport({ scale: parseFloat(c.style.width) / base.width * Math.min(devicePixelRatio || 1, 2) });
+      c.width = vp.width; c.height = vp.height; c.style.aspectRatio = base.width + "/" + base.height;
+      await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+    } catch {}
+  }), { root: box, rootMargin: "300px" });
+  const width = Math.min(box.clientWidth - 24, 900) * zoom;
+  box.replaceChildren(...Array.from({ length: doc.numPages }, (_, i) => {
+    const c = el("canvas"); c.dataset.p = i + 1; c.style.width = width + "px"; c.style.aspectRatio = "0.707"; return c;
+  }));
+  box.querySelectorAll("canvas").forEach((c) => io.observe(c));
+}
+
+async function openViewer(item) {
+  const url = "/api/" + code + "/file/" + item.id, kind = kindOf(item.name), box = $("#vbody"), v = ++view;
+  $("#vname").textContent = item.name;
+  $("#vdl").href = url; $("#vdl").download = item.name;
+  $("#zoomIn").hidden = $("#zoomOut").hidden = kind !== "pdf";
+  box.replaceChildren(el("p", "", "Loading…"));
+  $("#viewer").showModal();
+  const fail = () => { if (v === view) box.replaceChildren(el("p", "", "Can't preview this file. Use Download instead.")); };
+  if (kind !== "pdf") {
+    const m = el(kind); m.onerror = fail;
+    if (kind === "img") m.alt = item.name; else { m.controls = true; m.playsInline = true; }
+    m.src = url; box.replaceChildren(m); return;
+  }
+  try {
+    const lib = await import(PDFJS + "pdf.min.mjs");
+    lib.GlobalWorkerOptions.workerSrc = PDFJS + "pdf.worker.min.mjs";
+    const data = await (await api("file/" + item.id)).arrayBuffer();
+    if (v !== view) return;
+    task = lib.getDocument({ data, isEvalSupported: false });
+    const doc = await task.promise;
+    if (v !== view) return;
+    pdf = doc; zoom = 1; drawPdf();
+  } catch { fail(); }
+}
+
+$("#viewer").addEventListener("close", () => { view++; if (io) io.disconnect(); if (task) task.destroy(); task = pdf = null; $("#vbody").replaceChildren(); });
+$("#vclose").onclick = () => $("#viewer").close();
+const setZoom = (f) => { if (!pdf) return; zoom = Math.max(0.5, Math.min(3, zoom * f)); view++; drawPdf(); };
+$("#zoomIn").onclick = () => setZoom(1.25);
+$("#zoomOut").onclick = () => setZoom(0.8);
+
+// add a View button to previewable files
+const baseBubble = bubble;
+bubble = (i, onLoad) => {
+  const row = baseBubble(i, onLoad);
+  if (i.kind !== "text" && kindOf(i.name)) {
+    const b = el("button", "lnk", "View"); b.onclick = () => openViewer(i);
+    row.querySelector(".fa").prepend(b);
+  }
+  return row;
+};
+</script>
+`;
+
+// Range support so video/audio can play and seek (iPhone needs this).
+function ranged(req, value, headers, metadata) {
+  if (metadata?.kind === "text") return new Response(value, { headers });
+  headers.set("accept-ranges", "bytes");
+  const r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.get("range") || "");
+  if (!r || (!r[1] && !r[2])) return new Response(value, { headers });
+  const total = value.byteLength;
+  const start = r[1] ? Number(r[1]) : Math.max(0, total - Number(r[2]));
+  const end = r[1] && r[2] ? Math.min(Number(r[2]), total - 1) : total - 1;
+  if (start > end) return new Response(null, { status: 416, headers: { "content-range": "bytes */" + total } });
+  headers.set("content-range", "bytes " + start + "-" + end + "/" + total);
+  headers.set("content-length", String(end - start + 1));
+  return new Response(value.slice(start, end + 1), { status: 206, headers });
+}
+// ===== end add-on =====
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
@@ -46,7 +150,7 @@ export default {
     const m = url.pathname.match(/^\/api\/([a-z0-9]{4,8})\/(items|text|file)(?:\/([a-z0-9-]+))?$/i);
     if (!m) {
       if (url.pathname.startsWith("/api/")) return json({ error: "Not found" }, 404);
-      return new Response(HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
+      return new Response(HTML.replace("</body>", () => VIEWER + "</body>"), { headers: { "content-type": "text/html; charset=utf-8" } });
     }
 
     const code = m[1].toLowerCase();
@@ -106,7 +210,7 @@ export default {
         headers.set("content-length", String(value.byteLength));
         headers.set("x-content-type-options", "nosniff");
       }
-      return new Response(value, { headers });
+      return ranged(req, value, headers, metadata);
     }
 
     // Delete item
